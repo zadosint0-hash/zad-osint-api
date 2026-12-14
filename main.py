@@ -17,7 +17,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel
 
 # ============================================================================
-# .ENV LOADER & CONFIG (4 CORE / 8 GB RAM / 200 GB DISK TUNED)
+# .ENV LOADER & CONFIG (4 CORE / 8 GB RAM TUNED)
 # ============================================================================
 
 def _load_dotenv() -> None:
@@ -54,28 +54,26 @@ HF_REPO_TYPE = (os.getenv("HF_REPO_TYPE") or "bucket").strip().lower()
 HF_DEFAULT_FILE = (os.getenv("HF_DEFAULT_FILE") or "users_data.parquet").strip()
 HF_AUTO_DISCOVER = (os.getenv("HF_AUTO_DISCOVER") or "1").strip() in ("1", "true", "yes")
 
-# Comma-separated Hugging Face parquet URLs or local *.parquet files
 RAW_PARQUET_URLS = (os.getenv("PARQUET_URLS") or "").strip()
 PARQUET_SOURCES: list[str] = [u.strip() for u in RAW_PARQUET_URLS.split(",") if u.strip()]
 
-OWNER_USER = (os.getenv("ADMIN_USER") or "owner").strip()
-OWNER_PASS = os.getenv("ADMIN_PASS") or "ChangeOwnerPass123!"
+OWNER_USER = (os.getenv("ADMIN_USER") or "MAFIA").strip()
+OWNER_PASS = os.getenv("ADMIN_PASS") or "MAFIA@2026"
 SESSION_SECRET = os.getenv("SESSION_SECRET") or hashlib.sha256(
     f"{__file__}|{OWNER_USER}|{OWNER_PASS}".encode()
 ).hexdigest()
 SESSION_TTL = max(300, int(os.getenv("SESSION_TTL") or "86400"))
 
-DEV_TAG = os.getenv("DEVELOPER_TAG") or "@zadosint"
+DEV_TAG = os.getenv("DEVELOPER_TAG") or "SN X MAFIA X H4X"
 PAID_NOTICE = os.getenv("PAID_API_NOTICE") or "Paid API also available - Contact Telegram @zadosint"
 
-# Tuned for 4 Core + 8 GB RAM
 DUCK_THREADS = max(1, min(8, int(os.getenv("DUCK_THREADS") or "4")))
 DUCK_MEM_LIMIT = os.getenv("DUCK_MEM_LIMIT") or "3GB"
 
-app = FastAPI(title="ZAD OSINT Number-to-Info Platform", version="2.2.0")
+app = FastAPI(title="ZAD OSINT Number-to-Info Platform", version="2.3.0")
 
 # ============================================================================
-# SQLITE STORE (OWNERS, SUB-ADMINS, API KEYS, SECURITY RULES, ACCESS LOGS)
+# SQLITE STORE
 # ============================================================================
 
 _db_lock = threading.Lock()
@@ -161,8 +159,7 @@ def _init_sqlite() -> None:
                 (owner_hash, OWNER_USER),
             )
 
-        sec = conn.execute("SELECT id FROM security_settings WHERE id = 1").fetchone()
-        if not sec:
+        if not conn.execute("SELECT id FROM security_settings WHERE id = 1").fetchone():
             conn.execute(
                 """
                 INSERT INTO security_settings (id, theme, rate_limit_per_min, blocked_ips, allowed_ips, maintenance_mode, require_key)
@@ -170,8 +167,7 @@ def _init_sqlite() -> None:
                 """
             )
 
-        key_cnt = conn.execute("SELECT COUNT(*) FROM api_keys").fetchone()[0]
-        if key_cnt == 0:
+        if conn.execute("SELECT COUNT(*) FROM api_keys").fetchone()[0] == 0:
             default_key = "ZAD-OWNER-" + secrets.token_hex(6).upper()
             conn.execute(
                 """
@@ -268,14 +264,14 @@ def _check_rate_limit(ip: str, limit_per_min: int) -> bool:
     return True
 
 # ============================================================================
-# REAL HUGGING FACE HUB / BUCKET HELPERS
+# HUGGING FACE HUB / BUCKET / DATASET HELPERS
 # ============================================================================
 
 _hf_cache_lock = threading.Lock()
 _hf_discovered_cache: dict[str, Any] = {"ts": 0.0, "files": [], "parquet_urls": []}
 
 def _hf_headers() -> dict[str, str]:
-    h = {"User-Agent": "ZAD-OSINT-HF/2.2"}
+    h = {"User-Agent": "ZAD-OSINT-HF/2.3"}
     if HF_TOKEN:
         h["Authorization"] = f"Bearer {HF_TOKEN}"
     return h
@@ -331,15 +327,6 @@ def _hf_list_files(repo_id: Optional[str] = None, repo_type: Optional[str] = Non
         except Exception:
             continue
 
-    if not entries and HF_DEFAULT_FILE:
-        entries.append(
-            {
-                "path": HF_DEFAULT_FILE,
-                "size": 0,
-                "url": _hf_resolve_url(rid, HF_DEFAULT_FILE, rtype),
-            }
-        )
-
     with _hf_cache_lock:
         _hf_discovered_cache["ts"] = now
         _hf_discovered_cache["files"] = entries
@@ -352,8 +339,6 @@ def _hf_discover_parquet_urls() -> list[str]:
         _hf_list_files(HF_REPO_ID, HF_REPO_TYPE, force=False)
         with _hf_cache_lock:
             urls.extend(list(_hf_discovered_cache["parquet_urls"]))
-    if not urls and HF_REPO_ID and HF_DEFAULT_FILE:
-        urls.append(_hf_resolve_url(HF_REPO_ID, HF_DEFAULT_FILE, HF_REPO_TYPE))
     return urls
 
 def _hf_bucket_stats(repo_id: Optional[str] = None, repo_type: Optional[str] = None) -> dict[str, Any]:
@@ -368,39 +353,8 @@ def _hf_bucket_stats(repo_id: Optional[str] = None, repo_type: Optional[str] = N
         "total_bytes": total_bytes,
     }
 
-def _hf_download_file(filename: str, repo_id: Optional[str] = None, repo_type: Optional[str] = None, max_bytes: int = 268435456) -> dict[str, Any]:
-    rid = (repo_id or HF_REPO_ID).strip()
-    rtype = (repo_type or HF_REPO_TYPE).strip().lower()
-    clean_name = filename.strip().lstrip("/")
-    if not rid or not clean_name:
-        raise ValueError("repo_id and filename are required")
-
-    url = _hf_resolve_url(rid, clean_name, rtype)
-    local_name = clean_name.replace("/", "__")
-    dest = PARQUET_DIR / local_name
-
-    req = UrlRequest(url, headers=_hf_headers())
-    written = 0
-    with urlopen(req, timeout=30) as resp, open(dest, "wb") as out_f:
-        while True:
-            chunk = resp.read(1048576)
-            if not chunk:
-                break
-            written += len(chunk)
-            if written > max_bytes:
-                out_f.close()
-                dest.unlink(missing_ok=True)
-                raise ValueError(f"File exceeds safe download cap ({max_bytes} bytes)")
-            out_f.write(chunk)
-
-    global _duck_con
-    with _duck_lock:
-        _duck_con = None
-
-    return {"saved_to": str(dest), "bytes": written, "source_url": url}
-
 # ============================================================================
-# DUCKDB HUGGING FACE PARQUET ENGINE (mobile, name, fname, address, alt, circle, id, email)
+# DUCKDB PARQUET ENGINE (MAPPED TO ACTUAL COLUMNS)
 # ============================================================================
 
 _duck_lock = threading.Lock()
@@ -460,7 +414,7 @@ def _clean_field_val(val: Any) -> str:
     if val is None:
         return ""
     s = str(val).strip()
-    if s.lower() in ("null", "none", "nullll", "nan"):
+    if s.lower() in ("null", "none", "nullll", "nan", "na"):
         return ""
     return s
 
@@ -468,7 +422,6 @@ def _format_parquet_rows(raw_rows: list[tuple[Any, ...]], col_names: list[str]) 
     formatted: list[dict[str, Any]] = []
     for r in raw_rows:
         item = dict(zip(col_names, r))
-        # Case-insensitive lookup helper
         lower_map = {str(k).lower(): v for k, v in item.items()}
 
         def get_c(*keys: str) -> str:
@@ -480,29 +433,32 @@ def _format_parquet_rows(raw_rows: list[tuple[Any, ...]], col_names: list[str]) 
                     return _clean_field_val(lower_map[kl])
             return ""
 
-        mob = get_c("mobile", "mobile no.", "phoneNumber", "phone", "number", "contact")
+        mob = get_c("phoneNumber", "mobile", "mobile no.", "phone", "number", "contact")
+        alt = get_c("otherNumber", "alt", "alternative_number", "alt_mobile")
         name = get_c("name", "full_name")
-        fname = get_c("fname", "father_name", "fathersName", "father")
+        fname = get_c("fathersName", "fname", "father_name", "father")
         addr = get_c("address", "addr")
-        alt = get_c("alt", "alternative_number", "alt_mobile", "otherNumber")
-        circle = get_c("circle", "operator", "state", "source")
-        rec_id = get_c("id", "id_number", "uid")
-        email = get_c("email", "mail")
+        district = get_c("district")
+        pincode = get_c("pincode")
+        state = get_c("state")
+        town = get_c("town")
+        source = get_c("source", "circle", "operator")
 
         formatted.append(
             {
+                "phoneNumber": mob,
                 "mobile": mob,
+                "otherNumber": alt,
+                "alt": alt,
                 "name": name,
+                "fathersName": fname,
                 "fname": fname,
                 "address": addr,
-                "alt": alt,
-                "circle": circle,
-                "id": rec_id,
-                "email": email,
-                "father_name": fname,
-                "mobile no.": mob,
-                "alternative_number": alt,
-                "operator": circle,
+                "district": district,
+                "pincode": pincode,
+                "state": state,
+                "town": town,
+                "source": source,
             }
         )
     return formatted
@@ -513,14 +469,14 @@ def _query_parquet(
     name: str = "",
     city: str = "",
     pincode: str = "",
-    id_val: str = "",
     fname: str = "",
-    email: str = "",
-    circle: str = "",
+    state: str = "",
+    district: str = "",
+    source: str = "",
 ) -> tuple[list[dict[str, Any]], str]:
     targets = _discover_parquet_targets()
     if not targets:
-        return [], "parquet-idle"
+        return [], "parquet-no-source"
 
     sql_list = ", ".join("'" + t.replace("'", "''") + "'" for t in targets)
     con = _get_duck()
@@ -536,24 +492,32 @@ def _query_parquet(
                     return cols[n.lower()]
             return None
 
-        phone_cols = [c for c in (pick("mobile", "phoneNumber", "phone", "number"), pick("alt", "alternative_number", "alt_mobile", "otherNumber")) if c]
+        phone_cols = [
+            c
+            for c in (
+                pick("phoneNumber", "mobile", "phone", "number"),
+                pick("otherNumber", "alt", "alternative_number", "alt_mobile"),
+            )
+            if c
+        ]
         name_col = pick("name", "full_name")
-        fname_col = pick("fname", "father_name", "fathersName", "father")
-        addr_col = pick("address", "city", "district", "town")
-        circle_col = pick("circle", "operator", "state")
-        id_col = pick("id", "id_number", "uid")
-        email_col = pick("email", "mail")
+        fname_col = pick("fathersName", "fname", "father_name", "father")
+        addr_col = pick("address", "addr")
+        dist_col = pick("district")
+        pin_col = pick("pincode")
+        state_col = pick("state")
+        town_col = pick("town")
+        src_col = pick("source", "circle", "operator")
 
         clauses: list[str] = []
         variants = _phone_variants(number) if number else []
         if variants and phone_cols:
             var_sql = ", ".join("'" + v.replace("'", "''") + "'" for v in variants)
-            or_phone = [f"regexp_replace(CAST(\"{pc}\" AS VARCHAR), '[^0-9]', '', 'g') IN ({var_sql})" for pc in phone_cols]
+            or_phone = [
+                f"regexp_replace(CAST(\"{pc}\" AS VARCHAR), '[^0-9]', '', 'g') IN ({var_sql})"
+                for pc in phone_cols
+            ]
             clauses.append("(" + " OR ".join(or_phone) + ")")
-        elif number:
-            first_col = list(cols.values())[0]
-            var_sql = ", ".join("'" + v.replace("'", "''") + "'" for v in variants)
-            clauses.append(f"CAST(\"{first_col}\" AS VARCHAR) IN ({var_sql})")
 
         if name.strip() and name_col:
             esc = name.strip().replace("'", "''")
@@ -563,32 +527,35 @@ def _query_parquet(
             esc = fname.strip().replace("'", "''")
             clauses.append(f"CAST(\"{fname_col}\" AS VARCHAR) ILIKE '%{esc}%'")
 
-        if city.strip() and addr_col:
+        if city.strip():
             esc = city.strip().replace("'", "''")
-            clauses.append(f"CAST(\"{addr_col}\" AS VARCHAR) ILIKE '%{esc}%'")
+            loc_cols = [c for c in (addr_col, town_col, dist_col) if c]
+            if loc_cols:
+                clauses.append("(" + " OR ".join(f"CAST(\"{c}\" AS VARCHAR) ILIKE '%{esc}%'" for c in loc_cols) + ")")
 
-        if pincode.strip() and addr_col:
+        if pincode.strip() and pin_col:
             esc = pincode.strip().replace("'", "''")
-            clauses.append(f"CAST(\"{addr_col}\" AS VARCHAR) ILIKE '%{esc}%'")
+            clauses.append(f"CAST(\"{pin_col}\" AS VARCHAR) ILIKE '%{esc}%'")
 
-        if id_val.strip() and id_col:
-            esc = id_val.strip().replace("'", "''")
-            clauses.append(f"CAST(\"{id_col}\" AS VARCHAR) = '{esc}'")
+        if state.strip() and state_col:
+            esc = state.strip().replace("'", "''")
+            clauses.append(f"CAST(\"{state_col}\" AS VARCHAR) ILIKE '%{esc}%'")
 
-        if email.strip() and email_col:
-            esc = email.strip().replace("'", "''")
-            clauses.append(f"CAST(\"{email_col}\" AS VARCHAR) ILIKE '%{esc}%'")
+        if district.strip() and dist_col:
+            esc = district.strip().replace("'", "''")
+            clauses.append(f"CAST(\"{dist_col}\" AS VARCHAR) ILIKE '%{esc}%'")
 
-        if circle.strip() and circle_col:
-            esc = circle.strip().replace("'", "''")
-            clauses.append(f"CAST(\"{circle_col}\" AS VARCHAR) ILIKE '%{esc}%'")
+        if source.strip() and src_col:
+            esc = source.strip().replace("'", "''")
+            clauses.append(f"CAST(\"{src_col}\" AS VARCHAR) ILIKE '%{esc}%'")
 
         if not clauses:
             return [], "parquet-no-filter"
 
         where_sql = " AND ".join(clauses)
+        safe_limit = max(1, min(100, limit))
         cur = con.execute(
-            f"SELECT * FROM read_parquet([{sql_list}]) WHERE {where_sql} LIMIT {max(1, min(100, limit))}"
+            f"SELECT * FROM read_parquet([{sql_list}]) WHERE {where_sql} LIMIT {safe_limit}"
         )
         raw_rows = cur.fetchall()
         col_names = [d[0] for d in cur.description]
@@ -664,11 +631,13 @@ def health():
     targets = _discover_parquet_targets()
     return {
         "status": True,
+        "version": "2.3.0",
         "developer": DEV_TAG,
         "maintenance": sec["maintenance_mode"],
         "theme": sec["theme"],
         "hf_repo": HF_REPO_ID,
         "hf_repo_type": HF_REPO_TYPE,
+        "parquet_sources": targets,
         "parquet_sources_count": len(targets),
         "duckdb_threads": DUCK_THREADS,
         "duckdb_memory_limit": DUCK_MEM_LIMIT,
@@ -779,6 +748,47 @@ async def lookup_number(
         "data": rows,
     }
 
+class BatchNumReq(BaseModel):
+    key: str = ""
+    numbers: list[str]
+    limit_per_number: int = 10
+
+@app.post("/api/batch-num")
+async def batch_lookup_number(req: BatchNumReq, request: Request):
+    ip = _client_ip(request)
+    sec = _get_security()
+    if ip in sec["blocked_ips"] or sec["maintenance_mode"]:
+        raise HTTPException(status_code=403, detail="Access denied")
+    if not _check_rate_limit(ip, sec["rate_limit_per_min"]):
+        raise HTTPException(status_code=429, detail="Too many requests")
+
+    remaining = 999999
+    actor = "guest"
+    if sec["require_key"]:
+        ok, msg, remaining, actor = _validate_and_consume_key(req.key.strip())
+        if not ok:
+            raise HTTPException(status_code=401, detail=msg)
+
+    targets_num = ["".join(ch for ch in n if ch.isdigit()) for n in (req.numbers or [])[:20]]
+    targets_num = [n for n in targets_num if len(n) >= 6]
+    if not targets_num:
+        raise HTTPException(status_code=400, detail="Provide at least one valid phone number")
+
+    results: dict[str, list[dict[str, Any]]] = {}
+    for num in targets_num:
+        rows, _ = _query_parquet(number=num, limit=max(1, min(25, req.limit_per_number)))
+        results[num] = rows
+
+    _record_log("/api/batch-num", ",".join(targets_num), req.key or "none", actor, ip, True, "hf-parquet-duckdb", len(targets_num))
+    return {
+        "status": True,
+        "developer": DEV_TAG,
+        "paid_api": PAID_NOTICE,
+        "queried_count": len(targets_num),
+        "remaining_requests": remaining,
+        "results": results,
+    }
+
 @app.get("/search")
 async def search_multi_field(
     request: Request,
@@ -788,9 +798,9 @@ async def search_multi_field(
     fname: str = Query(default=""),
     city: str = Query(default=""),
     pincode: str = Query(default=""),
-    id: str = Query(default=""),
-    email: str = Query(default=""),
-    circle: str = Query(default=""),
+    state: str = Query(default=""),
+    district: str = Query(default=""),
+    source: str = Query(default=""),
     limit: int = Query(default=25, ge=1, le=100),
 ):
     ip = _client_ip(request)
@@ -813,7 +823,7 @@ async def search_multi_field(
             return JSONResponse(status_code=401, content={"status": False, "developer": DEV_TAG, "detail": msg})
 
     clean_num = "".join(ch for ch in number if ch.isdigit())
-    q_label = clean_num or name.strip() or fname.strip() or city.strip() or pincode.strip() or id.strip() or email.strip() or circle.strip()
+    q_label = clean_num or name.strip() or fname.strip() or city.strip() or pincode.strip() or state.strip() or district.strip() or source.strip()
     if not q_label:
         return JSONResponse(
             status_code=400,
@@ -828,10 +838,10 @@ async def search_multi_field(
             name=name,
             city=city,
             pincode=pincode,
-            id_val=id,
             fname=fname,
-            email=email,
-            circle=circle,
+            state=state,
+            district=district,
+            source=source,
         )
     except Exception as exc:
         _record_log("/search", q_label, key or "none", actor, ip, False, "duckdb-error", 0)
@@ -852,16 +862,6 @@ async def search_multi_field(
         "meta": {"engine": engine, "latency_ms": elapsed_ms, "sources_active": len(_discover_parquet_targets())},
         "data": rows,
     }
-
-@app.get("/api/share-link")
-def api_share_link(request: Request, key: str = Query(default=""), number: str = Query(default="")):
-    sess = _verify_session(request)
-    if not sess:
-        raise HTTPException(status_code=401, detail="Unauthorized")
-    base_url = str(request.base_url).rstrip("/")
-    clean_num = "".join(ch for ch in number if ch.isdigit())
-    url = f"{base_url}/num?key={quote(key.strip())}&number={quote(clean_num)}"
-    return {"status": True, "api_url": url, "curl_cmd": f'curl -s "{url}"'}
 
 # ============================================================================
 # ADMIN / OWNER AUTH & MANAGEMENT APIs
@@ -1063,6 +1063,37 @@ def api_toggle_key(key_id: int, request: Request):
         conn.close()
     return {"status": True}
 
+@app.delete("/api/keys/{key_id}")
+def api_delete_key(key_id: int, request: Request):
+    sess = _verify_session(request)
+    if not sess:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    with _db_lock:
+        conn = _get_sqlite()
+        row = conn.execute("SELECT id, owner_admin FROM api_keys WHERE id = ?", (key_id,)).fetchone()
+        if not row:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Key not found")
+        if sess["role"] != "owner" and row["owner_admin"] != sess["username"]:
+            conn.close()
+            raise HTTPException(status_code=403, detail="Forbidden")
+        conn.execute("DELETE FROM api_keys WHERE id = ?", (key_id,))
+        conn.commit()
+        conn.close()
+    return {"status": True}
+
+@app.post("/api/logs/clear")
+def api_clear_logs(request: Request):
+    sess = _verify_session(request)
+    if not sess or sess["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Only owner can clear logs")
+    with _db_lock:
+        conn = _get_sqlite()
+        conn.execute("DELETE FROM api_logs")
+        conn.commit()
+        conn.close()
+    return {"status": True}
+
 class SecurityUpdateReq(BaseModel):
     theme: Optional[str] = None
     rate_limit_per_min: Optional[int] = None
@@ -1121,6 +1152,24 @@ def api_add_parquet_source(req: ParquetSourceReq, request: Request):
         _duck_con = None
     return {"status": True, "parquet_sources": _discover_parquet_targets()}
 
+@app.get("/api/parquet/inspect")
+def api_parquet_inspect(request: Request):
+    sess = _verify_session(request)
+    if not sess:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    targets = _discover_parquet_targets()
+    if not targets:
+        return {"status": False, "sources": [], "columns": []}
+    sql_list = ", ".join("'" + t.replace("'", "''") + "'" for t in targets)
+    con = _get_duck()
+    with _duck_lock:
+        try:
+            desc = con.execute(f"DESCRIBE SELECT * FROM read_parquet([{sql_list}]) LIMIT 1").fetchall()
+            cols = [{"name": str(r[0]), "type": str(r[1])} for r in desc]
+            return {"status": True, "sources": targets, "columns": cols}
+        except Exception as exc:
+            return {"status": False, "sources": targets, "error": str(exc)}
+
 @app.get("/api/hf/files")
 def api_hf_files(request: Request, repo_id: Optional[str] = None, repo_type: Optional[str] = None, refresh: bool = False):
     sess = _verify_session(request)
@@ -1129,41 +1178,8 @@ def api_hf_files(request: Request, repo_id: Optional[str] = None, repo_type: Opt
     files = _hf_list_files(repo_id=repo_id, repo_type=repo_type, force=refresh)
     return {"status": True, "repo_id": repo_id or HF_REPO_ID, "count": len(files), "files": files}
 
-@app.get("/api/hf/stats")
-def api_hf_stats(request: Request, repo_id: Optional[str] = None, repo_type: Optional[str] = None):
-    sess = _verify_session(request)
-    if not sess:
-        raise HTTPException(status_code=401, detail="Unauthorized")
-    return {"status": True, "stats": _hf_bucket_stats(repo_id=repo_id, repo_type=repo_type)}
-
-class HfDownloadReq(BaseModel):
-    filename: str
-    repo_id: Optional[str] = None
-    repo_type: Optional[str] = None
-    max_mb: int = 256
-
-@app.post("/api/hf/download")
-def api_hf_download(req: HfDownloadReq, request: Request):
-    sess = _verify_session(request)
-    if not sess:
-        raise HTTPException(status_code=401, detail="Unauthorized")
-    if sess["role"] != "owner":
-        raise HTTPException(status_code=403, detail="Only owner can download HF files to server")
-    try:
-        res = _hf_download_file(
-            filename=req.filename,
-            repo_id=req.repo_id,
-            repo_type=req.repo_type,
-            max_bytes=max(1, min(1024, req.max_mb)) * 1048576,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"HF download failed: {exc}")
-    return {"status": True, "download": res, "parquet_sources": _discover_parquet_targets()}
-
 # ============================================================================
-# ICON-FIRST GLASSMORPHISM UI (WHITE-BLUE, WHITE-RED, BLACK-RED)
+# GLASSMORPHISM UI
 # ============================================================================
 
 def _render_shell(title: str, active_theme: str, body_html: str) -> str:
@@ -1300,7 +1316,7 @@ def _render_shell(title: str, active_theme: str, body_html: str) -> str:
     margin-bottom: 5px;
     font-weight: 600;
   }}
-  .input, .select {{
+  .input {{
     width: 100%;
     padding: 9px 12px;
     border-radius: 10px;
@@ -1341,7 +1357,7 @@ def _render_shell(title: str, active_theme: str, body_html: str) -> str:
     <div class="brand">
       <i class="fa-solid fa-shield-halved"></i>
       <span>ZAD OSINT // NUMBER-TO-INFO</span>
-      <span class="pill"><i class="fa-solid fa-database"></i> DUCKDB PARQUET</span>
+      <span class="pill"><i class="fa-solid fa-database"></i> DUCKDB PARQUET v2.3</span>
     </div>
     <div class="theme-switch">
       <button type="button" class="t-btn" data-t="white-blue" onclick="setTheme('white-blue')"><i class="fa-solid fa-droplet"></i> White Blue</button>
@@ -1390,7 +1406,7 @@ def login_page(request: Request, err: Optional[str] = None):
     body = f"""
     <div class="glass card" style="max-width:440px;margin:48px auto;">
       <div class="card-title"><i class="fa-solid fa-lock"></i> Admin & Owner Authentication</div>
-      <p class="muted"><i class="fa-solid fa-circle-info"></i> Owner credentials loaded from environment configuration.</p>
+      <p class="muted"><i class="fa-solid fa-circle-info"></i> Sign in with your configured owner or admin account.</p>
       {err_box}
       <form method="post" action="/login">
         <div class="field">
@@ -1416,23 +1432,23 @@ def dashboard_page(request: Request):
     body = """
     <div class="grid-2">
       <div class="glass card">
-        <div class="card-title"><i class="fa-solid fa-magnifying-glass"></i> Live Number Lookup (/num)</div>
+        <div class="card-title"><i class="fa-solid fa-magnifying-glass"></i> Live Number & Batch Lookup</div>
         <div class="field">
           <label><i class="fa-solid fa-key"></i> API Key</label>
           <input class="input" id="qKey" placeholder="ZAD-...">
         </div>
         <div class="field">
-          <label><i class="fa-solid fa-phone"></i> Target Number</label>
-          <input class="input" id="qNum" placeholder="9999999891">
+          <label><i class="fa-solid fa-phone"></i> Target Number (or comma-separated for Batch)</label>
+          <input class="input" id="qNum" placeholder="9740833852">
         </div>
         <div class="field">
           <label><i class="fa-solid fa-link"></i> Direct API Endpoint</label>
           <input class="input" id="apiEndpointBox" readonly placeholder="/num?key=...&number=...">
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button class="btn" onclick="runLookup()"><i class="fa-solid fa-bolt"></i> Query Parquet</button>
-          <button class="btn ghost" onclick="copyApiUrl()"><i class="fa-solid fa-copy"></i> Copy API</button>
-          <button class="btn ghost" onclick="shareApiUrl()"><i class="fa-solid fa-share-nodes"></i> Share API</button>
+          <button class="btn" onclick="runLookup()"><i class="fa-solid fa-bolt"></i> Query /num</button>
+          <button class="btn ghost" onclick="runBatch()"><i class="fa-solid fa-layer-group"></i> Batch Lookup</button>
+          <button class="btn ghost" onclick="copyApiUrl()"><i class="fa-solid fa-copy"></i> Copy URL</button>
         </div>
         <pre id="qOut">Ready.</pre>
       </div>
@@ -1441,7 +1457,7 @@ def dashboard_page(request: Request):
         <div class="card-title"><i class="fa-solid fa-key"></i> Issue API Key</div>
         <div class="field">
           <label><i class="fa-solid fa-tag"></i> Label</label>
-          <input class="input" id="kLabel" value="Partner Key">
+          <input class="input" id="kLabel" value="Client Key">
         </div>
         <div class="field">
           <label><i class="fa-solid fa-gauge"></i> Daily Limit</label>
@@ -1479,7 +1495,7 @@ def dashboard_page(request: Request):
       </div>
 
       <div class="glass card">
-        <div class="card-title"><i class="fa-solid fa-shield"></i> Owner: Security & Hugging Face Parquet</div>
+        <div class="card-title"><i class="fa-solid fa-shield"></i> Owner: Security & Parquet Sources</div>
         <div class="field">
           <label><i class="fa-solid fa-tachometer-alt"></i> Rate Limit / Min</label>
           <input class="input" id="sRpm" type="number" value="60">
@@ -1489,18 +1505,13 @@ def dashboard_page(request: Request):
           <input class="input" id="sBlocked" placeholder="1.2.3.4, 5.6.7.8">
         </div>
         <div class="field">
-          <label><i class="fa-solid fa-link"></i> Add Hugging Face Parquet URL</label>
-          <input class="input" id="pUrl" placeholder="https://huggingface.co/buckets/Zadosint556/Inddatainonefile-bucket/resolve/main/users_data.parquet">
-        </div>
-        <div class="field">
-          <label><i class="fa-solid fa-download"></i> Sync HF Repo File to Local Parquet Dir</label>
-          <input class="input" id="hfFile" value="users_data.parquet">
+          <label><i class="fa-solid fa-link"></i> Direct Parquet URL</label>
+          <input class="input" id="pUrl" placeholder="https://huggingface.co/.../users_data.parquet">
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button class="btn" onclick="saveSecurity()"><i class="fa-solid fa-floppy-disk"></i> Save Security</button>
-          <button class="btn ghost" onclick="addParquetUrl()"><i class="fa-solid fa-cloud-arrow-down"></i> Add Parquet</button>
-          <button class="btn ghost" onclick="listHfFiles()"><i class="fa-solid fa-folder-open"></i> List HF Files</button>
-          <button class="btn ghost" onclick="downloadHfFile()"><i class="fa-solid fa-file-arrow-down"></i> Sync File</button>
+          <button class="btn ghost" onclick="addParquetUrl()"><i class="fa-solid fa-plus"></i> Add Parquet</button>
+          <button class="btn ghost" onclick="inspectParquet()"><i class="fa-solid fa-table-columns"></i> Inspect Schema</button>
         </div>
         <pre id="sMsg"></pre>
       </div>
@@ -1528,7 +1539,7 @@ def dashboard_page(request: Request):
               <th><i class="fa-solid fa-tag"></i> Label</th>
               <th><i class="fa-solid fa-user-tie"></i> Owner</th>
               <th><i class="fa-solid fa-chart-simple"></i> Usage</th>
-              <th><i class="fa-solid fa-toggle-on"></i> Action</th>
+              <th><i class="fa-solid fa-toggle-on"></i> Actions</th>
             </tr>
           </thead>
           <tbody id="keyTbody"></tbody>
@@ -1537,7 +1548,10 @@ def dashboard_page(request: Request):
     </div>
 
     <div class="glass card" id="logsCard" style="display:none;">
-      <div class="card-title"><i class="fa-solid fa-clipboard-list"></i> API Audit & Security Logs</div>
+      <div class="card-title" style="justify-content:space-between;">
+        <span><i class="fa-solid fa-clipboard-list"></i> API Audit & Security Logs</span>
+        <button class="t-btn" onclick="clearLogs()"><i class="fa-solid fa-trash"></i> Clear Logs</button>
+      </div>
       <div style="overflow-x:auto;">
         <table>
           <thead>
@@ -1557,7 +1571,7 @@ def dashboard_page(request: Request):
     <script>
       function buildApiUrl() {
         const k = encodeURIComponent(document.getElementById("qKey").value.trim());
-        const n = encodeURIComponent(document.getElementById("qNum").value.trim());
+        const n = encodeURIComponent(document.getElementById("qNum").value.split(",")[0].trim());
         const full = `${window.location.origin}/num?key=${k}&number=${n}`;
         document.getElementById("apiEndpointBox").value = full;
         return full;
@@ -1571,17 +1585,6 @@ def dashboard_page(request: Request):
         } catch (e) {
           document.getElementById("qOut").textContent = url;
         }
-      }
-
-      async function shareApiUrl() {
-        const url = buildApiUrl();
-        if (navigator.share) {
-          try {
-            await navigator.share({title: "ZAD OSINT API", url: url});
-            return;
-          } catch (e) {}
-        }
-        copyApiUrl();
       }
 
       async function loadOverview() {
@@ -1616,7 +1619,10 @@ def dashboard_page(request: Request):
             <td>${k.label}</td>
             <td>${k.owner_admin}</td>
             <td>${k.used_today} / ${k.daily_limit}</td>
-            <td><button class="t-btn" onclick="toggleKey(${k.id})"><i class="fa-solid fa-power-off"></i> ${k.active ? "Disable" : "Enable"}</button></td>
+            <td style="display:flex;gap:6px;">
+              <button class="t-btn" onclick="toggleKey(${k.id})"><i class="fa-solid fa-power-off"></i> ${k.active ? "Disable" : "Enable"}</button>
+              <button class="t-btn" onclick="deleteKey(${k.id})"><i class="fa-solid fa-trash"></i></button>
+            </td>
           </tr>
         `).join("");
 
@@ -1631,6 +1637,8 @@ def dashboard_page(request: Request):
               <td>${l.hits}</td>
             </tr>
           `).join("");
+        } else {
+          document.getElementById("logsCard").style.display = "none";
         }
       }
 
@@ -1639,6 +1647,21 @@ def dashboard_page(request: Request):
         const r = await fetch(url);
         const j = await r.json();
         document.getElementById("qOut").textContent = JSON.stringify(j, null, 2);
+        loadOverview();
+      }
+
+      async function runBatch() {
+        const nums = document.getElementById("qNum").value.split(",").map(s => s.trim()).filter(Boolean);
+        const r = await fetch("/api/batch-num", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({
+            key: document.getElementById("qKey").value.trim(),
+            numbers: nums,
+            limit_per_number: 10
+          })
+        });
+        document.getElementById("qOut").textContent = JSON.stringify(await r.json(), null, 2);
         loadOverview();
       }
 
@@ -1658,6 +1681,16 @@ def dashboard_page(request: Request):
 
       async function toggleKey(id) {
         await fetch(`/api/keys/${id}/toggle`, {method: "POST"});
+        loadOverview();
+      }
+
+      async function deleteKey(id) {
+        await fetch(`/api/keys/${id}`, {method: "DELETE"});
+        loadOverview();
+      }
+
+      async function clearLogs() {
+        await fetch("/api/logs/clear", {method: "POST"});
         loadOverview();
       }
 
@@ -1699,17 +1732,8 @@ def dashboard_page(request: Request):
         document.getElementById("sMsg").textContent = JSON.stringify(await r.json(), null, 2);
       }
 
-      async function listHfFiles() {
-        const r = await fetch("/api/hf/files?refresh=true");
-        document.getElementById("sMsg").textContent = JSON.stringify(await r.json(), null, 2);
-      }
-
-      async function downloadHfFile() {
-        const r = await fetch("/api/hf/download", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({filename: document.getElementById("hfFile").value, max_mb: 256})
-        });
+      async function inspectParquet() {
+        const r = await fetch("/api/parquet/inspect");
         document.getElementById("sMsg").textContent = JSON.stringify(await r.json(), null, 2);
       }
 
